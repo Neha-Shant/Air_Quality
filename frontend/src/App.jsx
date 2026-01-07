@@ -202,52 +202,37 @@ const AirQuality = () => {
         try {
             console.log("Fetching air quality data for:", cityName);
             
-            // First, try to get data from WAQI API directly
-            const response = await axios.get(
-                `https://api.waqi.info/feed/${cityName}/?token=${TOKEN}`,
-                { timeout: 10000 }
-            );
+            // Call backend endpoint which fetches from WAQI and stores in MongoDB
+            const response = await axios.post(BACKEND_URL + '/get_aqi_data', {
+                city: cityName
+            }, {
+                headers: {
+                    'Content-Type': 'application/json'
+                },
+                timeout: 15000
+            });
 
-            console.log("WAQI API Response:", response.data);
+            console.log("Backend API Response:", response.data);
 
-            if (response.data.status === "error" && response.data.data === "Invalid key") {
-                setError("⚠️ API Token is invalid! Please:\n1. Get a new token from https://aqicn.org/data-platform/token/\n2. Update the TOKEN in App.jsx\n3. Restart the frontend");
+            if (response.data.error) {
+                setError(`⚠️ ${response.data.error}`);
                 setHealthPrecautions([]);
                 setPollutionSources([]);
                 return;
             }
 
-            if (response.data.status === "ok") {
-                const data = response.data.data;
+            if (response.data.waqi_data) {
+                const data = response.data.waqi_data;
                 setAqData(data);
                 setCity(cityName);
 
-                const iaqi = data.iaqi || {};
-                const co = iaqi.co?.v || 0;
-                const no2 = iaqi.no2?.v || 0;
-                const pm25 = iaqi.pm25?.v || 0;
-                const so2 = iaqi.so2?.v || 0;
-
-                console.log("Pollutant values:", { CO: co, NO2: no2, "PM2.5": pm25, SO2: so2 });
-                console.log("Sending to backend:", { CO: co, NO2: no2, "PM2.5": pm25, SO2: so2, city_name: cityName });
+                // Get ML prediction from response
+                const prediction = response.data.prediction;
                 
-                const mlResponse = await axios.post(BACKEND_URL + '/predict', {
-                    CO: co,
-                    NO2: no2,
-                    "PM2.5": pm25,
-                    SO2: so2,
-                    city_name: cityName
-                }, {
-                    headers: {
-                        'Content-Type': 'application/json'
-                    },
-                    timeout: 10000
-                });
+                console.log("Backend prediction:", prediction);
+                setMlResult(prediction);
                 
-                console.log("Backend response:", mlResponse.data);
-                setMlResult(mlResponse.data);
-                
-                const aqi = mlResponse.data.aqi;
+                const aqi = prediction.aqi;
                 
                 setHealthPrecautions(getHealthPrecautions(aqi));
                 setPollutionSources(getPollutionSources(cityName));
@@ -272,7 +257,7 @@ const AirQuality = () => {
                 if (err.response.status === 404) {
                     errorMessage = `City "${cityName}" not found. Try these cities: Delhi, Mumbai, London, New York, Tokyo, Paris`;
                 } else if (err.response.status === 401 || err.response.status === 403) {
-                    errorMessage = "API token is invalid or expired. Please check the TOKEN in App.jsx";
+                    errorMessage = "API token is invalid or expired. Please check the backend configuration.";
                 } else if (err.response.status === 429) {
                     errorMessage = "API rate limit exceeded. Please wait a few minutes before trying again.";
                 } else {
@@ -281,13 +266,7 @@ const AirQuality = () => {
             } else if (err.request) {
                 // Request made but no response
                 console.error("No response from server:", err.request);
-                
-                // Check which endpoint failed
-                if (err.config?.url?.includes('waqi.info')) {
-                    errorMessage = "Cannot connect to air quality API. Please check your internet connection.";
-                } else {
-                    errorMessage = "Cannot connect to backend server. Make sure Flask is running on port 5000.";
-                }
+                errorMessage = "Cannot connect to backend server. Make sure Flask is running on port 5000.";
             } else {
                 // Something else happened
                 console.error("Request error:", err.message);

@@ -8,11 +8,39 @@ from tensorflow.keras.models import load_model
 from flask_cors import CORS
 from functools import wraps
 from flask import current_app
+from pymongo import MongoClient
+from datetime import datetime
+from dotenv import load_dotenv
+
+# Load environment variables
+load_dotenv()
 
 # =======================
 # CONFIGURATION
 # =======================
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+
+# MongoDB Configuration
+MONGODB_URI = os.environ.get("MONGODB_URI")
+if MONGODB_URI:
+    try:
+        mongo_client = MongoClient(MONGODB_URI)
+        db = mongo_client['air_quality_db']
+        aqi_collection = db['aqi_readings']
+        predictions_collection = db['predictions']
+        print("✅ MongoDB Atlas connected successfully.")
+    except Exception as e:
+        print(f"❌ MongoDB connection error: {e}")
+        mongo_client = None
+        db = None
+        aqi_collection = None
+        predictions_collection = None
+else:
+    print("⚠️ MONGODB_URI not set. Running without database.")
+    mongo_client = None
+    db = None
+    aqi_collection = None
+    predictions_collection = None
 DATA_FILE = os.path.join(BASE_DIR, "corrected_precautionary_data.csv")
 MODEL_FILE = os.path.join(BASE_DIR, "pollution_cnn_lstm_model.h5")
 SCALER_FILE = os.path.join(BASE_DIR, "pollution_scaler.pkl")
@@ -163,6 +191,29 @@ def get_aqi_data():
         pm25 = iaqi.get("pm25", {}).get("v", 0)
         so2 = iaqi.get("so2", {}).get("v",0)
 
+        # Store real-time AQI data in MongoDB
+        if aqi_collection is not None:
+            try:
+                aqi_document = {
+                    "city": city,
+                    "timestamp": datetime.utcnow(),
+                    "aqi": waqi_data.get("data", {}).get("aqi"),
+                    "pollutants": {
+                        "co": co,
+                        "no2": no2,
+                        "pm25": pm25,
+                        "so2": so2
+                    },
+                    "location": {
+                        "coordinates": waqi_data.get("data", {}).get("city", {}).get("geo", [])
+                    },
+                    "raw_data": waqi_data.get("data")
+                }
+                aqi_collection.insert_one(aqi_document)
+                print(f"✅ Stored AQI data for {city} in MongoDB")
+            except Exception as e:
+                print(f"⚠️ Failed to store AQI data in MongoDB: {e}")
+
         # Call prediction logic
         prediction_response = predict_logic(co, no2, pm25, so2, city)
 
@@ -224,13 +275,102 @@ def predict_logic(co, no2, pm25, so2, city_name):
             "city": city_name # Add city name to the response for front-end clarity
         }
 
+        # Store prediction in MongoDB
+        if predictions_collection is not None:
+            try:
+                prediction_document = {
+                    "city": city_name,
+                    "timestamp": datetime.utcnow(),
+                    "input_pollutants": {
+                        "co": float(co),
+                        "no2": float(no2),
+                        "pm25": float(pm25),
+                        "so2": float(so2)
+                    },
+                    "predictions": response
+                }
+                predictions_collection.insert_one(prediction_document)
+                print(f"✅ Stored prediction for {city_name} in MongoDB")
+            except Exception as e:
+                print(f"⚠️ Failed to store prediction in MongoDB: {e}")
+
         return response
 
     except Exception as e:
         # Return a general, but informative, error for the frontend
         return {"error": f"An unexpected error occurred during prediction: {str(e)}"}
 
+# =======================
+# MONGODB ENDPOINTS
+# =======================
+
+@app.route('/api/historical/<city>', methods=['GET'])
+def get_historical_data(city):
+    """Get historical AQI readings for a specific city"""
+    if aqi_collection is None:
+        return jsonify({"error": "Database not connected"}), 500
+    
+    try:
+        # Get limit from query params (default 100)
+        limit = int(request.args.get('limit', 100))
+        
+        # Fetch historical data sorted by timestamp descending
+        historical_data = list(aqi_collection.find(
+            {"city": city},
+            {"_id": 0}  # Exclude MongoDB _id field
+        ).sort("timestamp", -1).limit(limit))
+        
+        return jsonify({
+            "city": city,
+            "count": len(historical_data),
+            "data": historical_data
+        }), 200
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+@app.route('/api/predictions/<city>', methods=['GET'])
+def get_predictions_history(city):
+    """Get prediction history for a specific city"""
+    if predictions_collection is None:
+        return jsonify({"error": "Database not connected"}), 500
+    
+    try:
+        limit = int(request.args.get('limit', 50))
+        
+        predictions = list(predictions_collection.find(
+            {"city": city},
+            {"_id": 0}
+        ).sort("timestamp", -1).limit(limit))
+        
+        return jsonify({
+            "city": city,
+            "count": len(predictions),
+            "data": predictions
+        }), 200
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+@app.route('/api/stats', methods=['GET'])
+def get_stats():
+    """Get overall statistics from the database"""
+    if db is None:
+        return jsonify({"error": "Database not connected"}), 500
+    
+    try:
+        total_readings = aqi_collection.count_documents({})
+        total_predictions = predictions_collection.count_documents({})
+        
+        # Get unique cities
+        unique_cities = aqi_collection.distinct("city")
+        
+        return jsonify({
+            "total_readings": total_readings,
+            "total_predictions": total_predictions,
+            "cities_monitored": len(unique_cities),
+            "cities": unique_cities
+        }), 200
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
 if __name__ == '__main__':
     app.run(host='0.0.0.0', port=5000, debug=False, use_reloader=False)
-
-
